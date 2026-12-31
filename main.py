@@ -1,120 +1,85 @@
 import os
+import sys
+
 import telebot
-from telebot import types
 from dotenv import load_dotenv
-import bot_logic
-import time
+from telebot import types
 
-# Load environment variables
-load_dotenv()
+from bot_logic import MENU, TEXT, AIBrain, Assistant
 
-# Initialize specialized classes from bot_logic
-try:
-    brain = bot_logic.AIBrain()
-    logger = bot_logic.LeadLogger()
-    whatsapp_client = bot_logic.WhatsAppClient()
-except Exception as e:
-    print(f"Critical Error during initialization: {e}")
-    exit(1)
+LANGUAGE_PROMPT = "Welcome to EveryBody Fitness! / Добро пожаловать!\nPlease choose a language / Выберите язык:"
 
-# Initialize Telegram Bot
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-if not TELEGRAM_TOKEN:
-    print("Error: TELEGRAM_BOT_TOKEN not found in .env")
-    exit(1)
 
-bot = telebot.TeleBot(TELEGRAM_TOKEN)
-
-# In-memory storage for user languages (in a real app, use a DB)
-user_languages = {}
-
-print("--- EveryBody Fitness AI Chatbot Started (Multi-Language) ---")
-print("Listening for Telegram messages...")
-
-def get_language_keyboard():
+def language_keyboard():
     markup = types.InlineKeyboardMarkup()
-    btn_en = types.InlineKeyboardButton("🇬🇧 English", callback_data="lang_en")
-    btn_ru = types.InlineKeyboardButton("🇷🇺 Русский", callback_data="lang_ru")
-    markup.add(btn_en, btn_ru)
+    markup.add(types.InlineKeyboardButton("🇬🇧 English", callback_data="lang_en"),
+               types.InlineKeyboardButton("🇷🇺 Русский", callback_data="lang_ru"))
     return markup
 
-@bot.message_handler(commands=['start', 'language'])
-def send_welcome(message):
-    bot.send_message(
-        message.chat.id, 
-        "Welcome to EveryBody Fitness! / Добро пожаловать!\n\nPlease select your language / Пожалуйста, выберите язык:",
-        reply_markup=get_language_keyboard()
-    )
 
-@bot.callback_query_handler(func=lambda call: call.data.startswith('lang_'))
-def callback_language(call):
-    lang_code = call.data.split('_')[1]
-    user_languages[call.message.chat.id] = lang_code
-    
-    confirm_msg = "Language set to English! How can I help you today?" if lang_code == 'en' else "Язык установлен на Русский! Чем могу помочь?"
-    
-    # Delete the button message to clean up chat
-    try:
-        bot.delete_message(chat_id=call.message.chat.id, message_id=call.message.message_id)
-    except:
-        pass
-
-    # Send confirmation with the main menu keyboard
-    bot.send_message(
-        chat_id=call.message.chat.id,
-        text=confirm_msg,
-        reply_markup=get_main_menu_keyboard(lang_code)
-    )
-
-def get_main_menu_keyboard(lang='en'):
+def menu_keyboard(language):
     markup = types.ReplyKeyboardMarkup(row_width=2, resize_keyboard=True)
-    if lang == 'en':
-        btn1 = types.KeyboardButton("📅 Class Schedule")
-        btn2 = types.KeyboardButton("💰 Prices")
-        btn3 = types.KeyboardButton("📍 Location")
-        btn4 = types.KeyboardButton("📝 Book a Class")
-    else:
-        btn1 = types.KeyboardButton("📅 Расписание")
-        btn2 = types.KeyboardButton("💰 Цены")
-        btn3 = types.KeyboardButton("📍 Адрес")
-        btn4 = types.KeyboardButton("📝 Записаться")
-    markup.add(btn1, btn2, btn3, btn4)
+    markup.add(*(types.KeyboardButton(label) for label in MENU[language]))
     return markup
 
-@bot.message_handler(func=lambda message: True)
-def handle_telegram_message(message):
-    user_id = message.from_user.username or message.from_user.first_name or "Unknown"
-    chat_id = message.chat.id
-    user_text = message.text
-    
-    # Check if language is set
-    if chat_id not in user_languages:
-        bot.send_message(
-            chat_id,
-            "Please select your language first / Пожалуйста, сначала выберите язык:",
-            reply_markup=get_language_keyboard()
-        )
-        return
 
-    lang = user_languages[chat_id]
-    print(f"Received message from {user_id} ({lang}): {user_text}")
-    
-    # Process through central logic
-    response_text = bot_logic.process_message(
-        platform="Telegram",
-        user_id=user_id,
-        user_message=user_text,
-        ai_brain=brain,
-        logger=logger,
-        language=lang
-    )
-    
-    # Send response back to Telegram with the main menu keyboard
-    bot.reply_to(message, response_text, reply_markup=get_main_menu_keyboard(lang))
+def build_bot(token, assistant, admin_chat_id=None):
+    bot = telebot.TeleBot(token)
+
+    def user_name(message):
+        return message.from_user.username or message.from_user.first_name or "Unknown"
+
+    @bot.message_handler(commands=["start", "language"])
+    def start(message):
+        bot.send_message(message.chat.id, LANGUAGE_PROMPT, reply_markup=language_keyboard())
+
+    @bot.message_handler(commands=["cancel"])
+    def cancel(message):
+        bot.send_message(message.chat.id, assistant.cancel(message.chat.id))
+
+    @bot.callback_query_handler(func=lambda call: call.data.startswith("lang_"))
+    def choose_language(call):
+        bot.answer_callback_query(call.id)
+        chat_id = call.message.chat.id
+        reply = assistant.set_language(chat_id, call.data.split("_", 1)[1])
+        bot.send_message(chat_id, reply, reply_markup=menu_keyboard(assistant.languages[chat_id]))
+
+    @bot.message_handler(content_types=["text"])
+    def on_text(message):
+        chat_id = message.chat.id
+        if chat_id not in assistant.languages:
+            bot.send_message(chat_id, LANGUAGE_PROMPT, reply_markup=language_keyboard())
+            return
+        bot.send_chat_action(chat_id, "typing")
+        reply, booking = assistant.handle(chat_id, user_name(message), message.text)
+        bot.send_message(chat_id, reply, reply_markup=menu_keyboard(assistant.languages[chat_id]))
+        if booking and admin_chat_id:
+            try:
+                bot.send_message(admin_chat_id, f"New booking from @{user_name(message)}\n"
+                                 f"Name: {booking['name']}\nPhone: {booking['phone']}\nClass: {booking['class']}")
+            except Exception as error:
+                print(f"Could not notify the admin: {error}")
+
+    @bot.message_handler(content_types=["photo", "voice", "video", "document", "sticker", "audio", "contact", "location"])
+    def not_text(message):
+        bot.send_message(message.chat.id, TEXT[assistant.languages.get(message.chat.id, "en")]["text_only"])
+
+    return bot
+
+
+def main():
+    load_dotenv()
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    if not token:
+        sys.exit("TELEGRAM_BOT_TOKEN is not set (see .env.example)")
+    try:
+        assistant = Assistant(AIBrain())
+    except ValueError as error:
+        sys.exit(str(error))
+    bot = build_bot(token, assistant, os.getenv("ADMIN_CHAT_ID"))
+    print("EveryBody Fitness bot is running. Press Ctrl+C to stop.")
+    bot.infinity_polling()
+
 
 if __name__ == "__main__":
-    try:
-        bot.infinity_polling()
-    except Exception as e:
-        print(f"Bot stopped due to error: {e}")
-        time.sleep(5)
+    main()

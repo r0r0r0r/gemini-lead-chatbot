@@ -8,3 +8,7 @@ __pycache__/
 .env
 .env.local
 .DS_Store
+.pytest_cache/
+leads.csv
+bookings.csv
+test_leads.csv
